@@ -2,7 +2,7 @@
 
 **鼠标移到托盘太阳图标，滚一下就能调外接屏亮度。** TrayBrightness 是 Windows 11 x64 的 Rust + Win32 原生工具，通过 DDC/CI 直接控制显示器亮度。
 
-[下载绿色版（365 KiB）](https://github.com/sAchNMN/TrayBrightness/releases/download/v0.1.1/TrayBrightness-0.1.1-win-x64-Portable.exe) · [下载安装版（2.10 MiB）](https://github.com/sAchNMN/TrayBrightness/releases/download/v0.1.1/TrayBrightness-0.1.1-win-x64-Setup.exe) · [v0.1.1 预发行版与校验值](https://github.com/sAchNMN/TrayBrightness/releases/tag/v0.1.1)
+[下载 v0.1.2 绿色版（392.5 KiB）](https://github.com/sAchNMN/TrayBrightness/releases/download/v0.1.2/TrayBrightness-0.1.2-win-x64-Portable.exe) · [下载 v0.1.2 安装版（2.11 MiB）](https://github.com/sAchNMN/TrayBrightness/releases/download/v0.1.2/TrayBrightness-0.1.2-win-x64-Setup.exe) · [v0.1.2 发布页与校验值](https://github.com/sAchNMN/TrayBrightness/releases/tag/v0.1.2)
 
 | 滚轮浮层 | 托盘面板 |
 | --- | --- |
