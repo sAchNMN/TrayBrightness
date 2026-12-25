@@ -5,8 +5,7 @@ thread_local! {
     static LIGHT: Cell<bool> = const { Cell::new(false) };
 }
 
-// Read only when opening a surface. No polling while the application is idle.
-pub(super) fn theme() {
+pub(super) fn theme() -> bool {
     let mut light = 0u32;
     let mut bytes = 4;
     unsafe {
@@ -20,7 +19,14 @@ pub(super) fn theme() {
             &mut bytes,
         );
     }
-    LIGHT.set(light != 0);
+    LIGHT.replace(light != 0) != (light != 0)
+}
+
+#[derive(Clone, Copy)]
+enum Thumb {
+    Normal,
+    Hovered,
+    Pressed,
 }
 
 pub(super) fn shape(window: HWND, w: i32, h: i32, diameter: i32) {
@@ -120,7 +126,15 @@ impl Painter {
         }
     }
 
-    fn bar(&mut self, edges: (f32, f32), y: f32, value: u8, osd: bool, enabled: bool) {
+    fn bar(
+        &mut self,
+        edges: (f32, f32),
+        y: f32,
+        value: u8,
+        osd: bool,
+        enabled: bool,
+        thumb: Thumb,
+    ) {
         let (left, right) = edges;
         let d = self.dpi as f32 / 96.;
         let light = LIGHT.get();
@@ -140,11 +154,17 @@ impl Painter {
         if value > 0 {
             self.rounded([left - r, y - r, x + r, y + r], r, fill);
         }
-        let knob = if osd { 7. * d } else { 10. * d };
+        let size = if osd { 7. } else { 10. };
+        let (knob, shadow, color) = match thumb {
+            Thumb::Normal => (size, 1.1, 0xffffff),
+            Thumb::Hovered => (size + 1.5, 1.2, 0xffffff),
+            Thumb::Pressed => (size + 0.5, 0.6, 0xdce9fc),
+        };
+        let knob = knob * d;
         self.circle(
             x,
-            y + 1.1 * d,
-            knob + 1.1 * d,
+            y + shadow * d,
+            knob + shadow * d,
             if light { 0xc8c9ce } else { 0x202126 },
         );
         self.circle(
@@ -153,17 +173,17 @@ impl Painter {
             knob + 0.65 * d,
             if light { 0xbfc0c4 } else { 0x787980 },
         );
-        self.circle(x, y, knob, 0xffffff);
+        self.circle(x, y, knob, color);
     }
 
     fn surface(
         &mut self,
         dc: HDC,
-        width: i32,
-        height: i32,
+        (width, height): (i32, i32),
         view: View,
         osd: bool,
         slider: Option<(u8, bool)>,
+        thumb: Thumb,
     ) {
         let dpi = self.dpi;
         let s = |v| scale(v, dpi);
@@ -185,6 +205,7 @@ impl Painter {
                 value,
                 false,
                 enabled,
+                thumb,
             );
         } else {
             self.pixels.fill(rim);
@@ -200,6 +221,7 @@ impl Painter {
                         view.value.unwrap_or(0),
                         true,
                         true,
+                        thumb,
                     );
                 }
                 if view.status == Status::Pending {
@@ -308,15 +330,30 @@ fn render(window: HWND, osd: bool, slider: Option<(u8, bool)>) -> LRESULT {
     unsafe { GetClientRect(window, &mut bounds) };
     let dpi = unsafe { GetDpiForWindow(window).max(96) };
     let view = VIEW.get();
+    let owns_track = |track: HWND| {
+        track == window
+            || (osd && !track.is_null() && unsafe { GetWindow(track, GW_OWNER) } == window)
+    };
+    let thumb = if owns_track(DRAG.get()) {
+        Thumb::Pressed
+    } else if owns_track(HOT.get()) {
+        Thumb::Hovered
+    } else {
+        Thumb::Normal
+    };
     if bounds.right > 0 && bounds.bottom > 0 {
         PAINTER.with_borrow_mut(|cache| {
             if cache.as_ref().is_none_or(|p| p.dpi != dpi) {
                 *cache = Some(Painter::new(dpi));
             }
-            cache
-                .as_mut()
-                .unwrap()
-                .surface(dc, bounds.right, bounds.bottom, view, osd, slider);
+            cache.as_mut().unwrap().surface(
+                dc,
+                (bounds.right, bounds.bottom),
+                view,
+                osd,
+                slider,
+                thumb,
+            );
         });
     }
     unsafe { EndPaint(window, &ps) };

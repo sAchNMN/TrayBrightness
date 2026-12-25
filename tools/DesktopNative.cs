@@ -30,6 +30,13 @@ public static class DesktopNative {
         public Guid Guid;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInterface {
+        public uint Size, Type, Reserved;
+        public Guid Class;
+        public ushort Name;
+    }
+
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "FindWindowW")] static extern IntPtr FindWindowNative(string cls, string title);
@@ -49,9 +56,23 @@ public static class DesktopNative {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string message);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, uint w, ref DeviceInterface l,
+        uint flags, uint ms, out UIntPtr result);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconId id, out Rect rect);
+
+    public static void MonitorDeviceChange(IntPtr window, uint change) {
+        var device = new DeviceInterface {
+            Size = (uint)Marshal.SizeOf(typeof(DeviceInterface)),
+            Type = 5,
+            Class = new Guid("e6f07b5f-ee97-4a90-b076-33f57bf4eaa7")
+        };
+        UIntPtr result;
+        if (SendMessageTimeoutW(window, 0x219, change, ref device, 2, 3000, out result) == IntPtr.Zero)
+            throw new System.ComponentModel.Win32Exception();
+    }
 
     public static IntPtr FindWindow(string cls, string title) {
         return FindWindowNative(cls, String.IsNullOrEmpty(title) ? null : title);

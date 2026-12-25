@@ -8,7 +8,10 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -18,6 +21,20 @@ use windows_sys::Win32::{
 
 pub const MSG_DUMP: u32 = WM_APP + 30;
 pub const MSG_TRIAL: u32 = WM_APP + 31;
+pub const MSG_EXTERNAL_BRIGHTNESS: u32 = WM_APP + 32;
+pub const MSG_FAILED_OPENS: u32 = WM_APP + 33;
+
+static BRIGHTNESS: AtomicU32 = AtomicU32::new(20);
+static FAILED_OPENS: AtomicU32 = AtomicU32::new(0);
+
+pub fn external_brightness(raw: u32) {
+    BRIGHTNESS.store(raw, Relaxed);
+    note("external-brightness", raw);
+}
+
+pub fn fail_opens(count: u32) {
+    FAILED_OPENS.store(count, Relaxed);
+}
 
 struct Trace {
     started: Instant,
@@ -40,10 +57,14 @@ thread_local! {
 }
 
 pub fn initialize() {
-    let path = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let path = args
+        .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("desktop-test.tsv"));
+    if let Some(count) = args.next().and_then(|arg| arg.to_str()?.parse().ok()) {
+        fail_opens(count);
+    }
     let _ = TRACE.set(Trace {
         started: Instant::now(),
         rows: Mutex::new(Vec::new()),
@@ -103,12 +124,22 @@ pub fn dump() {
     }
 }
 
-pub struct Simulated(u32);
+pub struct Simulated;
 
 impl Simulated {
     pub fn open() -> Result<Self, Fault> {
         note("open", 0);
-        Ok(Self(20))
+        if FAILED_OPENS
+            .try_update(Relaxed, Relaxed, |count| count.checked_sub(1))
+            .is_ok()
+        {
+            note("open-failed", 0);
+            return Err(Fault {
+                disconnected: true,
+                message: "亮度不可用，请检查 DDC/CI",
+            });
+        }
+        Ok(Self)
     }
 }
 
@@ -116,14 +147,15 @@ impl Monitor for Simulated {
     fn read(&mut self) -> Result<Reading, Fault> {
         let start = Instant::now();
         std::thread::sleep(Duration::from_millis(58));
-        row("ddc-read", self.0, start.elapsed());
-        Ok(Reading::new(self.0, 100).unwrap())
+        let raw = BRIGHTNESS.load(Relaxed);
+        row("ddc-read", raw, start.elapsed());
+        Ok(Reading::new(raw, 100).unwrap())
     }
 
     fn write(&mut self, raw: u32) -> Result<(), Fault> {
         let start = Instant::now();
         std::thread::sleep(Duration::from_millis(90));
-        self.0 = raw;
+        BRIGHTNESS.store(raw, Relaxed);
         row("ddc-write", raw, start.elapsed());
         Ok(())
     }

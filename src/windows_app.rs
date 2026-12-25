@@ -1,5 +1,6 @@
+#[cfg(not(feature = "desktop-test"))]
+use crate::autostart;
 use crate::{
-    autostart,
     state::{Brightness, OSD_TIME, Status, Wheel},
     tray::{self, Hover, Tray},
     ui::{Ui, View},
@@ -35,6 +36,9 @@ pub const MSG_DEVICE: u32 = WM_APP + 4;
 pub const MSG_SLIDER: u32 = WM_APP + 5;
 pub const MSG_PANEL_CLOSE: u32 = WM_APP + 6;
 pub const MSG_OSD_DRAG: u32 = WM_APP + 7;
+pub const MSG_SURFACE_WHEEL: u32 = WM_APP + 8;
+pub const MSG_RELATIVE: u32 = WM_APP + 9;
+pub const MSG_OSD_HOVER: u32 = WM_APP + 10;
 const TIMER_HOVER: usize = 1;
 const TIMER_OSD: usize = 2;
 const TIMER_CONFIRM: usize = 3;
@@ -191,6 +195,13 @@ fn alert(owner: HWND, text: &str) {
     };
 }
 
+fn monitor_device_change(w: WPARAM) -> bool {
+    matches!(
+        w as u32,
+        DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+    )
+}
+
 enum Action {
     None,
     Menu,
@@ -204,6 +215,7 @@ struct App {
     hover: Hover,
     last_hover: Option<(Instant, RECT)>,
     wheel: Wheel,
+    surface_wheel: Wheel,
     ui: Ui,
     state: Brightness,
     worker: Worker,
@@ -213,13 +225,13 @@ struct App {
     shell_retry: usize,
     osd_until: Option<Instant>,
     detail: Option<&'static str>,
-    resume: bool,
     suspended: bool,
     topology_at: Option<Instant>,
     menu: bool,
     shutting_down: bool,
     skip_click_until: Option<Instant>,
     tooltip: &'static str,
+    tooltip_value: Option<u8>,
 }
 
 impl App {
@@ -245,6 +257,7 @@ impl App {
             hover: Hover::new(),
             last_hover: None,
             wheel: Wheel::default(),
+            surface_wheel: Wheel::default(),
             ui,
             state: Brightness::new(),
             worker,
@@ -255,19 +268,19 @@ impl App {
             shell_retry: 0,
             osd_until: None,
             detail: None,
-            resume: false,
             suspended: false,
             menu: false,
             shutting_down: false,
             skip_click_until: None,
             tooltip: "",
+            tooltip_value: None,
         })
     }
 
     fn start(&mut self) {
         self.render();
         self.worker.invalidate(self.state.generation);
-        self.worker.probe(self.state.generation, true, false);
+        self.worker.probe(self.state.generation, true, true);
         self.install_tray();
     }
 
@@ -321,9 +334,26 @@ impl App {
                 }
                 _ => {}
             },
-            MSG_WHEEL if w == self.hover.epoch() => self.scroll(l as i16),
+            MSG_WHEEL if w == self.hover.epoch() => {
+                if self.still_hovering() {
+                    self.scroll(l as i16, true);
+                } else {
+                    self.disarm();
+                }
+            }
             MSG_LEAVE if w == self.hover.epoch() => self.disarm(),
+            MSG_SURFACE_WHEEL
+                if (w == 0 && self.ui.panel_visible()) || (w == 1 && self.ui.osd_visible()) =>
+            {
+                self.scroll(l as i16, false);
+            }
+            MSG_RELATIVE if self.ui.panel_visible() => {
+                self.relative(l as i32, Instant::now());
+            }
             MSG_SLIDER if self.ui.panel_visible() && w <= 100 => self.slider(w as u8),
+            MSG_OSD_HOVER if self.ui.osd_visible() => {
+                self.restart_osd_timeout(Instant::now());
+            }
             MSG_OSD_DRAG if self.ui.osd_visible() && !self.ui.panel_visible() => {
                 self.kill(TIMER_OSD);
                 if w <= 100 {
@@ -343,18 +373,11 @@ impl App {
             }
             MSG_DEVICE => self.device_events(),
             WM_TIMER => return self.on_timer(w),
-            WM_DISPLAYCHANGE => self.topology(false),
-            WM_DEVICECHANGE
-                if matches!(
-                    w as u32,
-                    DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
-                ) =>
-            {
-                self.topology(false)
-            }
+            WM_THEMECHANGED | WM_SETTINGCHANGE => self.ui.update_theme(),
+            WM_DISPLAYCHANGE => self.topology(),
+            WM_DEVICECHANGE if monitor_device_change(w) => self.topology(),
             WM_POWERBROADCAST if w as u32 == PBT_APMSUSPEND => {
                 self.suspended = true;
-                self.resume = false;
                 self.invalidate_device();
             }
             WM_POWERBROADCAST
@@ -364,11 +387,17 @@ impl App {
                 ) =>
             {
                 self.suspended = false;
-                self.topology(true)
+                self.topology()
             }
             WM_CLOSE | WM_ENDSESSION if message == WM_CLOSE || w != 0 => self.shutdown(),
             #[cfg(feature = "desktop-test")]
             crate::diagnostics::MSG_DUMP => crate::diagnostics::dump(),
+            #[cfg(feature = "desktop-test")]
+            crate::diagnostics::MSG_EXTERNAL_BRIGHTNESS if w <= 100 => {
+                crate::diagnostics::external_brightness(w as u32)
+            }
+            #[cfg(feature = "desktop-test")]
+            crate::diagnostics::MSG_FAILED_OPENS => crate::diagnostics::fail_opens(w as u32),
             _ => {}
         }
         Action::None
@@ -403,7 +432,7 @@ impl App {
 
     fn arm_hover(&mut self, rect: RECT) {
         if self.state.can_adjust() && self.hover.arm(self.window, self.instance, rect) {
-            self.timer(TIMER_HOVER, 65);
+            self.timer(TIMER_HOVER, 300);
             #[cfg(feature = "desktop-test")]
             crate::diagnostics::note("hook-on", 0);
         }
@@ -412,7 +441,9 @@ impl App {
     fn refresh(&mut self, now: Instant) {
         if self.state.begin_refresh(now) {
             self.worker.probe(self.state.generation, false, false);
-            self.render();
+            if self.state.display().is_none() {
+                self.render();
+            }
         }
     }
 
@@ -436,25 +467,38 @@ impl App {
         self.wheel.clear();
     }
 
-    fn scroll(&mut self, units: i16) {
+    fn scroll(&mut self, units: i16, tray: bool) {
         let now = Instant::now();
-        if !self.still_hovering() {
-            self.disarm();
-            return;
-        }
-        let delta = self.wheel.delta(units);
+        let delta = if tray {
+            self.wheel.delta(units)
+        } else {
+            self.surface_wheel.delta(units)
+        };
         if delta == 0 {
-            self.wheel
-                .discard_outward_remainder(self.state.interaction_goal());
-            return;
+            self.refresh(now);
+        } else {
+            self.relative(delta, now);
+            if self.state.can_adjust() && !self.ui.panel_visible() {
+                self.show_osd(now);
+            }
         }
+        let wheel = if tray {
+            &mut self.wheel
+        } else {
+            &mut self.surface_wheel
+        };
+        if !self.state.refreshing() {
+            wheel.discard_outward_remainder(self.state.interaction_goal());
+        }
+    }
+
+    fn relative(&mut self, delta: i32, now: Instant) {
+        self.refresh(now);
         #[cfg(feature = "desktop-test")]
         let previous = self.state.display();
         if let Some(target) = self.state.step(delta, now) {
             self.worker.write(target);
         }
-        self.wheel
-            .discard_outward_remainder(self.state.interaction_goal());
         #[cfg(feature = "desktop-test")]
         if let Some(value) = self
             .state
@@ -465,12 +509,11 @@ impl App {
         }
         self.render();
         self.schedule_confirmation(now);
-        if !self.ui.panel_visible() {
-            self.show_osd(now);
-        }
     }
 
     fn slider(&mut self, value: u8) {
+        #[cfg(feature = "desktop-test")]
+        crate::diagnostics::note("slider-input", u32::from(value));
         let now = Instant::now();
         if let Some(target) = self.state.absolute(value, now) {
             self.worker.write(target);
@@ -496,6 +539,7 @@ impl App {
             return;
         };
         self.hide_osd();
+        self.surface_wheel.clear();
         self.refresh(now);
         self.ui.show_panel(anchor, self.state.can_adjust());
     }
@@ -518,6 +562,10 @@ impl App {
                     if let Some(target) = self.state.refreshed(generation, result.ok(), now) {
                         self.worker.write(target);
                     }
+                    self.wheel
+                        .discard_outward_remainder(self.state.interaction_goal());
+                    self.surface_wheel
+                        .discard_outward_remainder(self.state.interaction_goal());
                     error = result.is_err() && waiting;
                     if result.is_ok()
                         && !self.menu
@@ -573,14 +621,21 @@ impl App {
             Status::WriteFailed => self.detail.unwrap_or("写入失败"),
             Status::Ready | Status::Pending => "",
         };
-        let tooltip = if detail.is_empty() {
-            "屏幕亮度"
+        let tooltip_value = if detail.is_empty() {
+            self.state.reading_percent()
         } else {
-            detail
+            None
         };
-        if tooltip != self.tooltip {
-            self.tray.tooltip(tooltip);
-            self.tooltip = tooltip;
+        if detail != self.tooltip || tooltip_value != self.tooltip_value {
+            if let Some(value) = tooltip_value {
+                self.tray.tooltip(&format!("屏幕亮度 {value}%"));
+                #[cfg(feature = "desktop-test")]
+                crate::diagnostics::note("tooltip", u32::from(value));
+            } else {
+                self.tray.tooltip(detail);
+            }
+            self.tooltip = detail;
+            self.tooltip_value = tooltip_value;
         }
         self.ui.update(
             View {
@@ -605,11 +660,10 @@ impl App {
         self.render();
     }
 
-    fn topology(&mut self, resume: bool) {
+    fn topology(&mut self) {
         if self.suspended {
             return;
         }
-        self.resume |= resume;
         if self.topology_at.is_none() {
             self.invalidate_device();
         }
@@ -630,7 +684,7 @@ impl App {
                 }
             }
             TIMER_OSD => {
-                if self.ui.osd_dragging() {
+                if self.ui.osd_engaged() {
                     self.kill(id);
                 } else if let Some(due) = self.osd_until.filter(|until| now < *until) {
                     self.deadline(TIMER_OSD, due, now);
@@ -646,8 +700,7 @@ impl App {
                         self.deadline(id, due, now);
                     } else {
                         self.topology_at = None;
-                        self.worker.probe(self.state.generation, true, self.resume);
-                        self.resume = false;
+                        self.worker.probe(self.state.generation, true, true);
                     }
                 }
             }
@@ -677,13 +730,22 @@ impl App {
             return;
         }
         self.ui.show_osd();
+        self.restart_osd_timeout(now);
+    }
+
+    fn restart_osd_timeout(&mut self, now: Instant) {
         let due = now + OSD_TIME;
         self.osd_until = Some(due);
-        self.deadline(TIMER_OSD, due, now);
+        if self.ui.osd_engaged() {
+            self.kill(TIMER_OSD);
+        } else {
+            self.deadline(TIMER_OSD, due, now);
+        }
     }
 
     fn hide_osd(&mut self) {
         if self.osd_until.take().is_some() {
+            self.surface_wheel.clear();
             self.kill(TIMER_OSD);
             self.ui.hide_osd();
             #[cfg(feature = "desktop-test")]
@@ -748,14 +810,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         });
         // Shell and User32 calls can dispatch sent messages while App is already borrowed.
         // Repost lifecycle notifications using only their scalar parameters.
-        if action.is_err()
-            && matches!(
-                message,
-                WM_CLOSE | WM_ENDSESSION | WM_DISPLAYCHANGE | WM_DEVICECHANGE | WM_POWERBROADCAST
-            )
-        {
-            unsafe { PostMessageW(window, message, w, 0) };
-            return LRESULT::from(message == WM_POWERBROADCAST);
+        if action.is_err() {
+            match message {
+                WM_DEVICECHANGE if monitor_device_change(w) => {
+                    // Both notifications request the same reprobe. Post one without a device buffer.
+                    unsafe { PostMessageW(window, WM_DISPLAYCHANGE, 0, 0) };
+                }
+                WM_CLOSE | WM_ENDSESSION | WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
+                    unsafe { PostMessageW(window, message, w, 0) };
+                    return LRESULT::from(message == WM_POWERBROADCAST);
+                }
+                _ => {}
+            }
         }
         let action = action.ok().flatten();
         match action {
@@ -775,14 +841,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
 
 fn popup(window: HWND) {
     #[cfg(not(feature = "desktop-test"))]
-    let (flags, enabled) = autostart::menu_title(autostart::enabled());
+    let (flags, title, enabled) = autostart::menu_title(autostart::registration());
     #[cfg(feature = "desktop-test")]
-    let (flags, enabled) = autostart::menu_title(Ok(false));
+    let (flags, title) = (MF_STRING, "开机启动");
     let menu = unsafe { CreatePopupMenu() };
     if !menu.is_null() {
         let mut point = POINT::default();
         unsafe {
-            AppendMenuW(menu, flags, 1, wide("开机启动").as_ptr());
+            AppendMenuW(menu, flags, 1, wide(title).as_ptr());
             AppendMenuW(menu, MF_STRING, 2, wide("退出").as_ptr());
             GetCursorPos(&mut point);
             SetForegroundWindow(window);
@@ -810,8 +876,6 @@ fn popup(window: HWND) {
                 {
                     alert(window, "无法更改开机启动，请检查当前账户权限。");
                 }
-                #[cfg(feature = "desktop-test")]
-                let _ = enabled;
             }
             2 => {
                 unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };

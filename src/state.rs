@@ -168,6 +168,14 @@ impl Brightness {
             && (self.refresh.is_some() || matches!(self.status, Status::Ready | Status::Pending))
     }
 
+    pub fn reading_percent(&self) -> Option<u8> {
+        self.reading.map(Reading::percent)
+    }
+
+    pub fn refreshing(&self) -> bool {
+        self.refresh.is_some()
+    }
+
     pub fn display(&self) -> Option<u8> {
         self.reading.map(|reading| {
             if self.status == Status::Pending {

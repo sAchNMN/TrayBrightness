@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string] $Executable,
     [Parameter(Mandatory)][string] $Evidence,
     [ValidateRange(0,100)][int] $CycleCount = 100,
+    [ValidateRange(0,3)][int] $StartupFailedOpens = 0,
     [switch] $KeepRunning
 )
 $ErrorActionPreference = 'Stop'
@@ -121,7 +122,7 @@ $zero = [IntPtr]::Zero
 foreach ($class in 'TrayBrightness.Receiver', 'TrayBrightness.Test.Receiver') {
     if ([DesktopNative]::FindWindow($class, $null) -ne $zero) { throw 'Another TrayBrightness instance is active.' }
 }
-$process = Start-Process -FilePath (Resolve-Path $Executable) -ArgumentList ('"' + $trace + '"') -PassThru -WindowStyle Hidden
+$process = Start-Process -FilePath (Resolve-Path $Executable) -ArgumentList ('"' + $trace + '" ' + $StartupFailedOpens) -PassThru -WindowStyle Hidden
 try {
     $main = $zero
     $exists = Wait-For {
@@ -137,6 +138,15 @@ try {
 
     $overflow = Overflow-Button
     $script:chevron = if ($overflow) { $overflow.Current.BoundingRectangle } else { $null }
+    if ($StartupFailedOpens -gt 0) {
+        Case 'synthetic-monitor-not-ready-at-startup' {
+            Assert-That (Wait-For { @(Update-Trace | Where-Object event -eq 'ddc-read').Count -ge 1 } 5000) 'The monitor did not recover at startup.'
+            $rows = @(Update-Trace)
+            Assert-That (@($rows | Where-Object event -eq 'open-failed').Count -eq $StartupFailedOpens) 'The configured startup failures did not occur.'
+            Assert-That (@($rows | Where-Object event -eq 'open').Count -eq ($StartupFailedOpens + 1)) 'The startup probe did not stop at the first success.'
+            "$StartupFailedOpens failed opens followed by one successful read"
+        }
+    }
     $icon = At-Icon
     $trayRoot = [DesktopNative]::RootClass($icon.X, $icon.Y)
     Write-Host "Icon rect $icon, root $trayRoot"
@@ -359,6 +369,45 @@ try {
         Assert-That (($resumed - $before) -eq 2) "Expected an open and read after resume, got $($resumed - $before) events."
     }
 
+    Case 'synthetic-delayed-monitor-reconnect' {
+        $before = @(Update-Trace).Count
+        Assert-That ([DesktopNative]::PostMessage($main, 0x8021, [IntPtr]2, $zero)) 'Could not queue failed opens.'
+        [DesktopNative]::MonitorDeviceChange($main, 0x8004)
+        [DesktopNative]::MonitorDeviceChange($main, 0x8000)
+        $reconnected = Wait-For {
+            @(Update-Trace | Select-Object -Skip $before | Where-Object event -eq 'ddc-read').Count -eq 1
+        } 3500
+        Assert-That $reconnected 'The monitor did not recover after two failed opens.'
+        Start-Sleep -Milliseconds 2300
+        $rows = @(Update-Trace | Select-Object -Skip $before)
+        $opens = @($rows | Where-Object event -eq 'open')
+        Assert-That ($opens.Count -eq 3) "Expected exactly three opens, got $($opens.Count)."
+        Assert-That (@($rows | Where-Object event -eq 'open-failed').Count -eq 2) 'Expected two failed opens.'
+        Assert-That (@($rows | Where-Object event -eq 'ddc-write').Count -eq 0) 'Reconnect unexpectedly wrote brightness.'
+        $firstGap = ([long]$opens[1].at_us - [long]$opens[0].at_us) / 1000
+        $secondGap = ([long]$opens[2].at_us - [long]$opens[1].at_us) / 1000
+        Assert-That ($firstGap -ge 390 -and $secondGap -ge 990) 'Retry backoff did not increase as configured.'
+        "2 failed opens, 1 successful open; gaps $firstGap ms and $secondGap ms"
+    }
+
+    Case 'synthetic-suspend-cancels-reconnect-backoff' {
+        $before = @(Update-Trace).Count
+        [void][DesktopNative]::PostMessage($main, 0x8021, [IntPtr]1, $zero)
+        [void][DesktopNative]::PostMessage($main, 0x7e, $zero, $zero)
+        $failed = Wait-For {
+            @(Update-Trace | Select-Object -Skip $before | Where-Object event -eq 'open-failed').Count -eq 1
+        } 1000
+        Assert-That $failed 'No failed open occurred before suspension.'
+        [void][DesktopNative]::PostMessage($main, 0x218, [IntPtr]4, $zero)
+        Start-Sleep -Milliseconds 650
+        $suspended = @(Update-Trace | Select-Object -Skip $before | Where-Object event -eq 'open')
+        Assert-That ($suspended.Count -eq 1) 'A reconnect attempt escaped while suspended.'
+        [void][DesktopNative]::PostMessage($main, 0x218, [IntPtr]18, $zero)
+        Assert-That (Wait-For {
+            @(Update-Trace | Select-Object -Skip $before | Where-Object event -eq 'ddc-read').Count -eq 1
+        } 2000) 'Resume did not trigger a new successful read.'
+    }
+
     Case 'synthetic-taskbar-created' {
         Off-Icon
         $message = [DesktopNative]::RegisterWindowMessage('TaskbarCreated')
@@ -371,6 +420,23 @@ try {
         Assert-That (Wait-For { [DesktopNative]::IsWindowVisible($osd) }) 'The recreated tray icon did not accept a scroll.'
         Off-Icon
         Assert-That (Wait-For { ![DesktopNative]::IsWindowVisible($osd) } 1600) 'OSD did not hide after tray recreation.'
+    }
+
+    if ($script:chevron -and $trayRoot -in @('NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland')) {
+        Case 'collapsed-icon-ignores-wheel' {
+            $icon = At-Icon
+            $before = @(Update-Trace | Where-Object event -eq 'input').Count
+            Hover-At ([int]($script:chevron.X + $script:chevron.Width / 2)) ([int]($script:chevron.Y + $script:chevron.Height / 2))
+            [DesktopNative]::Click($false)
+            Assert-That (Wait-For {
+                $folded = [DesktopNative]::IconRect($main)
+                $script:chevron.Contains([double]$folded.X, [double]$folded.Y)
+            }) 'Explorer did not collapse the overflow.'
+            Hover-At $icon.X $icon.Y
+            [DesktopNative]::Wheel(120, $false)
+            Assert-That (@(Update-Trace | Where-Object event -eq 'input').Count -eq $before) 'Wheel at the old icon coordinates changed brightness.'
+            Assert-That (![DesktopNative]::IsWindowVisible($osd)) 'Wheel at the old icon coordinates opened the OSD.'
+        }
     }
 
     Case 'high-speed-off-icon-and-stable-idle' {

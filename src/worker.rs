@@ -153,6 +153,7 @@ const DISCONNECTED: Fault = Fault {
     disconnected: true,
     message: "亮度不可用，请检查 DDC/CI",
 };
+const PROBE_BACKOFF_MS: [u64; 3] = [400, 1000, 2000];
 
 fn run<M: Monitor>(
     mailbox: &Mailbox,
@@ -177,12 +178,15 @@ fn run<M: Monitor>(
                 monitor = None;
             }
             let mut result = probe_read(&mut monitor, &mut open);
-            if result.is_err()
-                && probe.retry
-                && mailbox.wait(probe.generation, Duration::from_millis(400))
-            {
-                monitor = None;
-                result = probe_read(&mut monitor, &mut open);
+            if probe.retry {
+                for delay in PROBE_BACKOFF_MS {
+                    if result.is_ok()
+                        || !mailbox.wait(probe.generation, Duration::from_millis(delay))
+                    {
+                        break;
+                    }
+                    result = probe_read(&mut monitor, &mut open);
+                }
             }
             known_raw = result.as_ref().ok().map(|value| value.raw());
             publish(Event::Probed(probe.generation, result));

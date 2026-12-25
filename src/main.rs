@@ -4,7 +4,7 @@
 mod state;
 mod worker;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "desktop-test")))]
 mod autostart;
 #[cfg(all(windows, not(feature = "desktop-test")))]
 mod ddc;

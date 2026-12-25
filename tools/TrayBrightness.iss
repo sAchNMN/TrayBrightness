@@ -1,7 +1,19 @@
+#ifndef AppExe
+  #define AppExe SourcePath + "..\target\release\TrayBrightness.exe"
+#endif
+#ifndef AppVersion
+  #define AppVersion GetFileProductVersion(AppExe)
+#endif
+#if AppVersion == "" || AppVersion != GetFileProductVersion(AppExe)
+  #error AppVersion must match the TrayBrightness executable
+#endif
+
 [Setup]
 AppId=TrayBrightness
 AppName=TrayBrightness
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
 AppMutex=Local\TrayBrightness
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -19,7 +31,7 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\target\release\TrayBrightness.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppExe}"; DestDir: "{app}"; DestName: "TrayBrightness.exe"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\TrayBrightness"; Filename: "{app}\TrayBrightness.exe"

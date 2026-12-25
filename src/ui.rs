@@ -1,4 +1,7 @@
-use crate::{MSG_OSD_DRAG, MSG_PANEL_CLOSE, MSG_SLIDER, state::Status, wide};
+use crate::{
+    MSG_OSD_DRAG, MSG_OSD_HOVER, MSG_PANEL_CLOSE, MSG_RELATIVE, MSG_SLIDER, MSG_SURFACE_WHEEL,
+    state::Status, wide,
+};
 use std::{
     cell::{Cell, RefCell},
     mem::size_of,
@@ -11,7 +14,9 @@ use windows_sys::Win32::{
         Controls::*,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+            EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+            TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR,
+            VK_RIGHT, VK_UP,
         },
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -41,6 +46,8 @@ thread_local! {
     static PAINTER: RefCell<Option<Painter>> = const { RefCell::new(None) };
     static ADJUSTABLE: Cell<bool> = const { Cell::new(false) };
     static DRAG: Cell<HWND> = const { Cell::new(null_mut()) };
+    static DRAG_VALUE: Cell<Option<u8>> = const { Cell::new(None) };
+    static HOT: Cell<HWND> = const { Cell::new(null_mut()) };
 }
 
 pub struct Ui {
@@ -133,7 +140,9 @@ impl Ui {
         let availability_changed = ADJUSTABLE.replace(enabled) != enabled;
         let previous = VIEW.replace(view);
         if self.panel_visible() {
-            self.sync_slider(view, enabled);
+            if view.value != previous.value || availability_changed {
+                self.sync_slider(view, enabled);
+            }
             if view != previous {
                 unsafe { InvalidateRect(self.panel, null_mut(), 0) };
             }
@@ -218,6 +227,7 @@ impl Ui {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             } else {
+                clear_hot(self.osd_track);
                 ShowWindow(self.osd_track, SW_HIDE);
             }
         }
@@ -225,12 +235,33 @@ impl Ui {
 
     pub fn hide_osd(&self) {
         end_drag(self.osd_track);
+        clear_hot(self.osd_track);
         unsafe { ShowWindow(self.osd_track, SW_HIDE) };
         unsafe { ShowWindow(self.osd, SW_HIDE) };
     }
 
     pub fn osd_dragging(&self) -> bool {
         DRAG.get() == self.osd_track
+    }
+
+    pub fn osd_engaged(&self) -> bool {
+        self.osd_dragging() || HOT.get() == self.osd_track
+    }
+
+    pub fn update_theme(&self) {
+        let panel = self.panel_visible();
+        let osd = self.osd_visible();
+        if (panel || osd) && appearance::theme() {
+            unsafe {
+                if panel {
+                    InvalidateRect(self.panel, null_mut(), 0);
+                    InvalidateRect(self.slider, null_mut(), 0);
+                }
+                if osd {
+                    InvalidateRect(self.osd, null_mut(), 0);
+                }
+            }
+        }
     }
 
     pub fn show_panel(&self, anchor: RECT, enabled: bool) {
@@ -273,6 +304,7 @@ impl Ui {
 
     pub fn hide_panel(&self) {
         end_drag(self.slider);
+        clear_hot(self.slider);
         unsafe { ShowWindow(self.panel, SW_HIDE) };
     }
 }
@@ -365,21 +397,46 @@ unsafe extern "system" fn osd_track_proc(
 ) -> LRESULT {
     match message {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if ADJUSTABLE.get() => {
-            begin_drag(window);
-            osd_drag(window, Some(l), DRAG.get() != window);
+        WM_SETCURSOR if ADJUSTABLE.get() && l as u16 == HTCLIENT as u16 => hand_cursor(),
+        WM_MOUSEWHEEL if ADJUSTABLE.get() => {
+            let osd = unsafe { GetWindow(window, GW_OWNER) };
+            unsafe {
+                SendMessageW(
+                    GetWindow(osd, GW_OWNER),
+                    MSG_SURFACE_WHEEL,
+                    1,
+                    wheel_units(w),
+                )
+            };
             0
         }
-        WM_MOUSEMOVE if DRAG.get() == window => {
-            osd_drag(window, Some(l), false);
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if ADJUSTABLE.get() => {
+            begin_drag(window);
+            update_osd_hover(window, inside_client(window, l));
+            osd_drag(window, Some(l), DRAG.get() != window);
+            invalidate_osd(window);
+            0
+        }
+        WM_MOUSEMOVE if ADJUSTABLE.get() => {
+            update_osd_hover(window, inside_client(window, l));
+            if DRAG.get() == window {
+                osd_drag(window, Some(l), false);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            update_osd_hover(window, false);
             0
         }
         WM_LBUTTONUP if end_drag(window) => {
+            update_osd_hover(window, inside_client(window, l));
             osd_drag(window, Some(l), true);
+            invalidate_osd(window);
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE if end_drag(window) => {
             osd_drag(window, None, true);
+            invalidate_osd(window);
             0
         }
         _ => unsafe { DefWindowProcW(window, message, w, l) },
@@ -390,7 +447,22 @@ unsafe extern "system" fn panel_proc(window: HWND, message: u32, w: WPARAM, l: L
     match message {
         WM_PAINT => crate::callback(|| paint(window, false)),
         WM_ERASEBKGND => 1,
+        WM_MOUSEWHEEL => {
+            unsafe {
+                SendMessageW(
+                    GetWindow(window, GW_OWNER),
+                    MSG_SURFACE_WHEEL,
+                    0,
+                    wheel_units(w),
+                )
+            };
+            0
+        }
         WM_HSCROLL if l != 0 => {
+            // Native key-up sends TB_ENDTRACK even when the subclass handled key-down.
+            if w as u16 == TB_ENDTRACK as u16 {
+                return 0;
+            }
             let control = l as HWND;
             let position = unsafe { SendMessageW(control, TBM_GETPOS, 0, 0) };
             unsafe {
@@ -424,35 +496,122 @@ unsafe extern "system" fn slider_proc(
     owner: usize,
 ) -> LRESULT {
     match message {
+        WM_MOUSEWHEEL => {
+            unsafe { SendMessageW(owner as HWND, MSG_SURFACE_WHEEL, 0, wheel_units(w)) };
+            return 0;
+        }
+        WM_SETCURSOR if ADJUSTABLE.get() && l as u16 == HTCLIENT as u16 => {
+            return hand_cursor();
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             unsafe { SetFocus(window) };
             begin_drag(window);
-            panel_drag(window, owner as HWND, l);
+            panel_drag(window, owner as HWND, l, false);
+            unsafe { InvalidateRect(window, null_mut(), 0) };
             return 0;
         }
-        WM_MOUSEMOVE if DRAG.get() == window => {
-            panel_drag(window, owner as HWND, l);
+        WM_MOUSEMOVE => {
+            if set_hot(window, ADJUSTABLE.get() && inside_client(window, l)) {
+                unsafe { InvalidateRect(window, null_mut(), 0) };
+            }
+            if DRAG.get() == window {
+                panel_drag(window, owner as HWND, l, false);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if clear_hot(window) {
+                unsafe { InvalidateRect(window, null_mut(), 0) };
+            }
             return 0;
         }
         WM_LBUTTONUP if end_drag(window) => {
-            panel_drag(window, owner as HWND, l);
+            panel_drag(window, owner as HWND, l, true);
+            unsafe { InvalidateRect(window, null_mut(), 0) };
             return 0;
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            end_drag(window);
+        WM_CAPTURECHANGED | WM_CANCELMODE if end_drag(window) => {
+            unsafe { InvalidateRect(window, null_mut(), 0) };
         }
-        _ => {}
-    }
-    match message {
+        WM_KEYDOWN if w == WPARAM::from(VK_ESCAPE) => {
+            unsafe { PostMessageW(owner as HWND, MSG_PANEL_CLOSE, 1, 0) };
+            return 0;
+        }
+        WM_KEYDOWN => {
+            let delta = match w as u16 {
+                VK_LEFT | VK_UP => -2,
+                VK_RIGHT | VK_DOWN => 2,
+                VK_PRIOR => -unsafe { SendMessageW(window, TBM_GETPAGESIZE, 0, 0) },
+                VK_NEXT => unsafe { SendMessageW(window, TBM_GETPAGESIZE, 0, 0) },
+                _ => 0,
+            };
+            if delta != 0 {
+                unsafe { SendMessageW(owner as HWND, MSG_RELATIVE, 0, delta) };
+                return 0;
+            }
+        }
         WM_PAINT => return crate::callback(|| appearance::paint_slider(window)),
         WM_ERASEBKGND => return 1,
         _ => {}
     }
-    if message == WM_KEYDOWN && w == WPARAM::from(VK_ESCAPE) {
-        unsafe { PostMessageW(owner as HWND, MSG_PANEL_CLOSE, 1, 0) };
-        return 0;
-    }
     unsafe { DefSubclassProc(window, message, w, l) }
+}
+
+fn wheel_units(w: WPARAM) -> LPARAM {
+    LPARAM::from((w >> 16) as i16)
+}
+
+fn hand_cursor() -> LRESULT {
+    unsafe { SetCursor(LoadCursorW(null_mut(), IDC_HAND)) };
+    1
+}
+
+fn inside_client(window: HWND, l: LPARAM) -> bool {
+    let mut bounds = RECT::default();
+    unsafe { GetClientRect(window, &mut bounds) };
+    let x = mouse_x(l);
+    let y = i32::from((l >> 16) as i16);
+    x >= 0 && x < bounds.right && y >= 0 && y < bounds.bottom
+}
+
+fn clear_hot(window: HWND) -> bool {
+    if HOT.get() != window {
+        return false;
+    }
+    HOT.set(null_mut());
+    true
+}
+
+fn set_hot(window: HWND, inside: bool) -> bool {
+    if !inside {
+        return clear_hot(window);
+    }
+    if HOT.get() == window {
+        return false;
+    }
+    let mut tracking = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    if unsafe { TrackMouseEvent(&mut tracking) } == 0 {
+        return false;
+    }
+    HOT.set(window);
+    true
+}
+
+fn invalidate_osd(track: HWND) {
+    unsafe { InvalidateRect(GetWindow(track, GW_OWNER), null_mut(), 0) };
+}
+
+fn update_osd_hover(track: HWND, inside: bool) {
+    if set_hot(track, inside) {
+        invalidate_osd(track);
+        let osd = unsafe { GetWindow(track, GW_OWNER) };
+        unsafe { SendMessageW(GetWindow(osd, GW_OWNER), MSG_OSD_HOVER, 0, 0) };
+    }
 }
 
 fn mouse_x(l: LPARAM) -> i32 {
@@ -485,6 +644,7 @@ fn begin_drag(window: HWND) {
     unsafe { SetCapture(window) };
     if unsafe { GetCapture() } == window {
         DRAG.set(window);
+        DRAG_VALUE.set(None);
     }
 }
 
@@ -508,18 +668,22 @@ fn osd_drag(window: HWND, point: Option<LPARAM>, finished: bool) {
         bounds.right -= 1;
         track_percent(mouse_x(l), bounds)
     });
-    unsafe {
-        SendMessageW(
-            GetWindow(osd, GW_OWNER),
-            MSG_OSD_DRAG,
-            value.map_or(101, WPARAM::from),
-            LPARAM::from(finished),
-        );
+    if finished || DRAG_VALUE.replace(value) != value {
+        unsafe {
+            SendMessageW(
+                GetWindow(osd, GW_OWNER),
+                MSG_OSD_DRAG,
+                value.map_or(101, WPARAM::from),
+                LPARAM::from(finished),
+            );
+        }
     }
 }
 
-fn panel_drag(window: HWND, owner: HWND, l: LPARAM) {
-    if let Some(value) = track_percent(mouse_x(l), track(window, 12, 12)) {
+fn panel_drag(window: HWND, owner: HWND, l: LPARAM, finished: bool) {
+    if let Some(value) = track_percent(mouse_x(l), track(window, 12, 12))
+        && (finished || DRAG_VALUE.replace(Some(value)) != Some(value))
+    {
         unsafe { SendMessageW(owner, MSG_SLIDER, WPARAM::from(value), 0) };
     }
 }
