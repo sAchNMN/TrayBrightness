@@ -1,0 +1,149 @@
+{
+  "ProcessId": 18832,
+  "IconRectangle": "1675,942,1715,982",
+  "IconRoot": "TopLevelWindowForOverflowXamlIsland",
+  "Dpi": 96,
+  "RapidWithDelay": {
+    "Accepted": 20,
+    "Attempts": 20,
+    "IntervalMs": [
+      16.0038,
+      16.0025,
+      16.0026,
+      16.0028,
+      16.0032,
+      16.0028,
+      16.0025,
+      16.0035,
+      16.0043,
+      16.0046,
+      16.0047,
+      16.0018,
+      16.003,
+      16.0032,
+      16.003,
+      16.0027,
+      16.0041,
+      16.0019,
+      16.0018,
+      16.0013
+    ]
+  },
+  "WarmSamples": 110,
+  "WarmP95Ms": 0.725,
+  "ColdMs": 4.952,
+  "Cycles": [
+    {
+      "Cycles": 1,
+      "Resources": {
+        "Handles": 204,
+        "Gdi": 22,
+        "User": 19,
+        "Private": 2949120
+      }
+    },
+    {
+      "Cycles": 25,
+      "Resources": {
+        "Handles": 204,
+        "Gdi": 22,
+        "User": 19,
+        "Private": 3198976
+      }
+    },
+    {
+      "Cycles": 50,
+      "Resources": {
+        "Handles": 204,
+        "Gdi": 22,
+        "User": 19,
+        "Private": 3198976
+      }
+    },
+    {
+      "Cycles": 75,
+      "Resources": {
+        "Handles": 204,
+        "Gdi": 22,
+        "User": 19,
+        "Private": 3481600
+      }
+    },
+    {
+      "Cycles": 100,
+      "Resources": {
+        "Handles": 204,
+        "Gdi": 22,
+        "User": 19,
+        "Private": 3481600
+      }
+    }
+  ],
+  "Cases": [
+    {
+      "Name": "second-instance",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "wheel-osd-focus-and-track-hit-test",
+      "Pass": true,
+      "Result": "dpi=96; rect=820,928,1100,984"
+    },
+    {
+      "Name": "rapid-entry-20",
+      "Pass": false,
+      "Result": "First wheel lost 19/20 with no programmed motion-to-wheel delay; accepted 1."
+    },
+    {
+      "Name": "rapid-entry-with-16ms",
+      "Pass": true,
+      "Result": "20/20"
+    },
+    {
+      "Name": "osd-new-input-extends-timeout",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "warm-input-to-paint",
+      "Pass": true,
+      "Result": "N=110; P95=0.725 ms; first=4.952 ms"
+    },
+    {
+      "Name": "slider-click-key-drag-dismiss",
+      "Pass": true,
+      "Result": "dpi=96; rect=1551,835,1839,927"
+    },
+    {
+      "Name": "osd-zero-and-hundred",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "menu-and-resource-cycles",
+      "Pass": true,
+      "Result": "[{\"Cycles\":1,\"Resources\":{\"Handles\":204,\"Gdi\":22,\"User\":19,\"Private\":2949120}},{\"Cycles\":25,\"Resources\":{\"Handles\":204,\"Gdi\":22,\"User\":19,\"Private\":3198976}},{\"Cycles\":50,\"Resources\":{\"Handles\":204,\"Gdi\":22,\"User\":19,\"Private\":3198976}},{\"Cycles\":75,\"Resources\":{\"Handles\":204,\"Gdi\":22,\"User\":19,\"Private\":3481600}},{\"Cycles\":100,\"Resources\":{\"Handles\":204,\"Gdi\":22,\"User\":19,\"Private\":3481600}}]"
+    },
+    {
+      "Name": "synthetic-topology-and-resume",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "synthetic-suspend-disables-wheel-and-delays-probe",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "synthetic-taskbar-created",
+      "Pass": true,
+      "Result": null
+    },
+    {
+      "Name": "high-speed-off-icon-and-stable-idle",
+      "Pass": true,
+      "Result": "5576 pointer moves / 1579 ms"
+    }
+  ]
+}
